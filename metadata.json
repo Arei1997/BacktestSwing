@@ -1,0 +1,8 @@
+{
+  "name": "Meridian Desk",
+  "description": "Trading 212 Invest swing-trading strategy handbook, automatic stop-loss and position sizing calculator, structured trade ledger, and £4,500 to £5,000 milestone tracker.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
