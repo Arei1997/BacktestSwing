@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  BarChart2,
   KeyRound,
   RefreshCw,
   Search,
@@ -10,13 +11,18 @@ import {
 import {
   CalculatorPrefill,
   IntegrationStatus,
+  RiskBrakeStatus,
   ScreenedCandidate,
   ScreenerScanResponse,
+  TradeRecord,
 } from '../types/trading';
 import { formatPrice } from '../utils/tradingEngine';
+import { evaluateCandidateRules, ScreenerCandleChart } from './ScreenerCandleChart';
 
 interface ScreenerViewProps {
   integrationStatus: IntegrationStatus | null;
+  brakes: RiskBrakeStatus;
+  openTrades: TradeRecord[];
   onRefreshStatus: () => void;
   onSendToCalculator: (prefill: CalculatorPrefill) => void;
 }
@@ -26,6 +32,8 @@ type ViewFilter = 'matches' | 'trend' | 'all';
 
 export const ScreenerView: React.FC<ScreenerViewProps> = ({
   integrationStatus,
+  brakes,
+  openTrades,
   onRefreshStatus,
   onSendToCalculator,
 }) => {
@@ -36,6 +44,8 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ScreenerScanResponse | null>(null);
+  const [lastCustomTickers, setLastCustomTickers] = useState<string[]>([]);
+  const [selectedChartTicker, setSelectedChartTicker] = useState<string | null>(null);
 
   const alpacaReady = integrationStatus?.alpaca.configured ?? false;
 
@@ -47,6 +57,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
         .split(/[\s,;]+/)
         .map((s) => s.trim().toUpperCase())
         .filter(Boolean);
+      setLastCustomTickers(customTickers);
 
       const res = await fetch('/api/screener/scan', {
         method: 'POST',
@@ -57,15 +68,30 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
           forceRefresh,
         }),
       });
-      const data = await res.json();
+      const raw = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      } catch {
+        throw new Error(`Screener returned HTTP ${res.status}.`);
+      }
       if (!res.ok) {
-        setError(data.error || 'Could not complete market scan.');
+        setError(String(data.error || 'Could not complete market scan.'));
         setResult(null);
       } else {
-        setResult(data as ScreenerScanResponse);
+        const parsed = data as unknown as ScreenerScanResponse;
+        setResult(parsed);
+        const preferredCustom = customTickers.find((sym) =>
+          parsed.candidates.some((c) => c.ticker.toUpperCase() === sym)
+        );
+        setSelectedChartTicker(preferredCustom || parsed.candidates[0]?.ticker || null);
       }
-    } catch {
-      setError('Network error while contacting the screener backend.');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Network error while contacting the screener backend.'
+      );
     } finally {
       setLoading(false);
     }
@@ -80,6 +106,24 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
       return true;
     });
   }, [result, viewFilter, setupFilter]);
+
+  const customTickerResults = useMemo(() => {
+    if (!result || lastCustomTickers.length === 0) return [];
+    const byTicker = new Map(result.candidates.map((c) => [c.ticker.toUpperCase(), c]));
+    return lastCustomTickers.map((sym) => ({
+      ticker: sym,
+      candidate: byTicker.get(sym) || null,
+    }));
+  }, [result, lastCustomTickers]);
+
+  const selectedChartCandidate = useMemo(() => {
+    if (!result || !selectedChartTicker) return null;
+    return (
+      result.candidates.find(
+        (c) => c.ticker.toUpperCase() === selectedChartTicker.toUpperCase()
+      ) || null
+    );
+  }, [result, selectedChartTicker]);
 
   const handleSelectCandidate = (c: ScreenedCandidate) => {
     const isNasdaq = c.ticker === 'QQQ' || c.ticker === 'QQQM';
@@ -106,7 +150,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
             Handbook Setup Screener
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Screens split-adjusted daily candles via Alpaca Market Data ({integrationStatus?.alpaca.feed?.toUpperCase() || 'IEX'} feed) against your Pot 2 &amp; Pot 3 rules
+            Screens split-adjusted daily candles via Alpaca Market Data ({integrationStatus?.alpaca.feed?.toUpperCase() || 'SIP'} consolidated feed) against your Pot 2 &amp; Pot 3 rules
           </p>
         </div>
 
@@ -154,14 +198,14 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
             <div className="p-3 rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <p className="font-semibold text-slate-900 dark:text-slate-100">ALPACA_DATA_FEED</p>
               <p className="text-[11px] font-sans text-slate-500 dark:text-slate-400 mt-0.5">
-                Optional: <code className="font-mono">iex</code> (free default) or <code className="font-mono">sip</code>
+                Optional: <code className="font-mono">sip</code> (default, full market 15m delayed) or <code className="font-mono">iex</code>
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Free Alpaca Paper accounts include multi-symbol daily OHLCV bars via the IEX feed — no brokerage deposit required.
+              Free Alpaca Paper accounts unlock full consolidated US market (SIP) daily bars and true exchange volume up to 15 minutes behind live market — exact for after-close swing scans.
             </p>
             <button
               type="button"
@@ -176,7 +220,13 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
       )}
 
       {/* Scan Controls */}
-      <section className="p-5 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-4">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (alpacaReady && !loading) void runScan(false);
+        }}
+        className="p-5 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-4"
+      >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
           <div className="lg:col-span-5">
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
@@ -229,8 +279,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
 
           <div className="lg:col-span-2">
             <button
-              type="button"
-              onClick={() => runScan(false)}
+              type="submit"
               disabled={!alpacaReady || loading}
               className="w-full px-4 py-2 text-xs font-medium rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap"
             >
@@ -238,7 +287,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
             </button>
           </div>
         </div>
-      </section>
+      </form>
 
       {/* Error */}
       {error && (
@@ -309,6 +358,118 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
             </div>
           </div>
         </section>
+      )}
+
+      {/* Custom Watchlist Direct Check (Always Visible Regardless of Filter) */}
+      {customTickerResults.length > 0 && (
+        <section className="rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Custom Watchlist Result ({customTickerResults.length})
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Shows every custom ticker you scanned, including stocks disqualified by the trend or setup rules
+              </p>
+            </div>
+            {viewFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setViewFilter('all')}
+                className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline whitespace-nowrap"
+              >
+                Show All {result?.scannedCount} Scanned
+              </button>
+            )}
+          </div>
+          <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {customTickerResults.map(({ ticker, candidate }) => {
+              if (!candidate) {
+                return (
+                  <div key={ticker} className="px-5 py-3 flex items-center justify-between text-xs">
+                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {ticker}
+                    </span>
+                    <span className="text-red-700 dark:text-red-400">
+                      No sufficient daily history returned by Alpaca (check ticker symbol).
+                    </span>
+                  </div>
+                );
+              }
+              const customVerdict = evaluateCandidateRules(
+                candidate,
+                result?.marketRegime || null,
+                brakes,
+                openTrades
+              );
+              return (
+                <div
+                  key={ticker}
+                  className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                        {candidate.ticker}
+                      </span>
+                      <span
+                        className={
+                          customVerdict.status === 'buy-stop-ready'
+                            ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                            : customVerdict.status === 'monitor'
+                            ? 'font-medium text-amber-700 dark:text-amber-400'
+                            : 'text-red-700 dark:text-red-400'
+                        }
+                      >
+                        · {customVerdict.shortLabel} ({customVerdict.passedCount}/{customVerdict.totalCount} rules) — {customVerdict.headline}
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      Close {formatPrice(candidate.close, 'USD')} · 20e ${candidate.ema20.toFixed(2)} · 50s ${candidate.sma50.toFixed(2)} · 200s ${candidate.sma200.toFixed(2)} · 6m RS vs SPY{' '}
+                      {candidate.rs6mVsSpy >= 0 ? '+' : ''}
+                      {candidate.rs6mVsSpy.toFixed(1)}%
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedChartTicker(candidate.ticker)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                        selectedChartTicker === candidate.ticker
+                          ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <BarChart2 className="w-3 h-3" />
+                      <span>Chart</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCandidate(candidate)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                    >
+                      <span>Size Trade</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Interactive Live Daily Chart for Selected Stock */}
+      {selectedChartCandidate && (
+        <ScreenerCandleChart
+          key={selectedChartCandidate.ticker}
+          candidate={selectedChartCandidate}
+          marketRegime={result?.marketRegime || null}
+          brakes={brakes}
+          openTrades={openTrades}
+          onSelectForCalculator={handleSelectCandidate}
+          onClose={() => setSelectedChartTicker(null)}
+        />
       )}
 
       {/* Results Table */}
@@ -384,10 +545,23 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
-                  {visibleCandidates.map((c) => (
+                  {visibleCandidates.map((c) => {
+                    const isSelected = selectedChartTicker === c.ticker;
+                    const verdict = evaluateCandidateRules(
+                      c,
+                      result?.marketRegime || null,
+                      brakes,
+                      openTrades
+                    );
+                    return (
                     <tr
                       key={c.ticker}
-                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30 transition-colors"
+                      onClick={() => setSelectedChartTicker(c.ticker)}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'bg-teal-50/70 dark:bg-teal-950/30'
+                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/30'
+                      }`}
                     >
                       <td className="py-3 pl-5 pr-3">
                         <div className="font-semibold font-mono text-slate-900 dark:text-slate-100">
@@ -402,19 +576,24 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                       </td>
 
                       <td className="py-3 px-3">
-                        <div
-                          className={
-                            c.setupMatch
-                              ? 'font-medium text-teal-800 dark:text-teal-300'
-                              : 'text-slate-500 dark:text-slate-400'
-                          }
-                        >
-                          {c.setupMatch || 'Trend Leader (No Pullback Yet)'}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={
+                              verdict.status === 'buy-stop-ready'
+                                ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                                : verdict.status === 'monitor'
+                                ? 'font-medium text-amber-700 dark:text-amber-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }
+                          >
+                            {verdict.shortLabel}
+                          </span>
+                          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            ({verdict.passedCount}/{verdict.totalCount})
+                          </span>
                         </div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {c.candleSignal}
-                          {c.volumeContracting ? ' · Light Vol' : ''}
-                          {c.pullbackDays > 0 ? ` · ${c.pullbackDays}d off high` : ''}
+                          {c.setupMatch || (!c.passesTrendFilter ? 'Below 50/200 SMA' : 'Watching Pullback')} · {c.candleSignal}
                         </div>
                       </td>
 
@@ -464,17 +643,38 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                       </td>
 
                       <td className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => handleSelectCandidate(c)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white transition-colors"
-                        >
-                          <span>Size Trade</span>
-                          <ArrowRight className="w-3 h-3" />
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedChartTicker(c.ticker);
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium rounded-md border transition-colors ${
+                              isSelected
+                                ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
+                                : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <BarChart2 className="w-3 h-3" />
+                            <span>Chart</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSelectCandidate(c);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white transition-colors"
+                          >
+                            <span>Size Trade</span>
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef } from 'react';
 import {
   ArrowDownToLine,
   CheckCircle2,
@@ -8,148 +8,51 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
-  AccountSettings,
   IbkrPosition,
   IbkrSyncPayload,
   IntegrationStatus,
   TradeRecord,
 } from '../types/trading';
-import { formatGbp, formatPrice, round2 } from '../utils/tradingEngine';
+import { formatGbp, formatPrice } from '../utils/tradingEngine';
 
 interface PortfolioSyncViewProps {
   integrationStatus: IntegrationStatus | null;
-  settings: AccountSettings;
   existingTrades: TradeRecord[];
   quietMode: boolean;
+  payload: IbkrSyncPayload | null;
+  loading: boolean;
+  progressMsg: string | null;
+  error: string | null;
+  onSyncIbkr: (forceRefresh: boolean) => void;
+  onUploadXml: (file: File) => void;
   onRefreshStatus: () => void;
-  onImportPosition: (trade: TradeRecord) => void;
+  onImportPosition: (pos: IbkrPosition) => void;
   onSyncLiveBalance: (totalValueGbp: number) => void;
 }
 
 export const PortfolioSyncView: React.FC<PortfolioSyncViewProps> = ({
   integrationStatus,
-  settings,
   existingTrades,
   quietMode,
+  payload,
+  loading,
+  progressMsg,
+  error,
+  onSyncIbkr,
+  onUploadXml,
   onRefreshStatus,
   onImportPosition,
   onSyncLiveBalance,
 }) => {
-  const [payload, setPayload] = useState<IbkrSyncPayload | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const xmlInputRef = useRef<HTMLInputElement>(null);
 
   const ibkrReady = integrationStatus?.ibkr.configured ?? false;
-
-  const fetchIbkrSync = async (forceRefresh = false) => {
-    if (!ibkrReady) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/ibkr/sync${forceRefresh ? '?refresh=1' : ''}`);
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Could not sync IBKR Flex statement.');
-      } else {
-        setPayload(data as IbkrSyncPayload);
-      }
-    } catch {
-      setError('Network error while contacting the IBKR Flex sync proxy.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (ibkrReady && !payload) {
-      void fetchIbkrSync(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ibkrReady]);
-
-  const handleUploadXml = async (file: File) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const xml = await file.text();
-      const res = await fetch('/api/ibkr/parse-xml', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ xml }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Could not parse uploaded IBKR XML file.');
-      } else {
-        setPayload(data as IbkrSyncPayload);
-      }
-    } catch {
-      setError('Could not read uploaded XML file.');
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const openTickersInLog = new Set(
     existingTrades
       .filter((t) => t.status !== 'closed')
       .map((t) => t.ticker.toUpperCase())
   );
-
-  const handleImportPosition = (pos: IbkrPosition) => {
-    const isNasdaq =
-      pos.symbol === 'QQQ' ||
-      pos.symbol === 'QQQM' ||
-      pos.symbol === 'EQQQ' ||
-      pos.symbol === 'CNX1';
-    const fx =
-      pos.currency === 'USD'
-        ? pos.fxRateToBase > 0 && pos.fxRateToBase !== 1
-          ? round2(1 / pos.fxRateToBase)
-          : settings.defaultFxRate
-        : 1;
-
-    // Conservative 5% placeholder stop until user enters their exact IBKR GTC stop price
-    const placeholderStop = round2(pos.costBasisPrice * 0.95);
-    const riskGbp = round2(((pos.costBasisPrice - placeholderStop) * pos.quantity) / fx);
-    const costGbp = round2((pos.costBasisPrice * pos.quantity) / fx);
-
-    const imported: TradeRecord = {
-      id: `ibkr-${Date.now()}-${pos.symbol}`,
-      ticker: pos.symbol,
-      pot: isNasdaq ? 'nasdaq' : 'swing',
-      sector: isNasdaq ? 'Index ETF (Nasdaq-100)' : 'Technology',
-      currency: pos.currency,
-      fxRate: fx,
-      setupType: isNasdaq ? 'Nasdaq 50-Day Pullback' : 'Pullback to 20 EMA',
-      status: 'open',
-      entryDate: pos.reportDate || new Date().toISOString().slice(0, 10),
-      entryPrice: round2(pos.costBasisPrice),
-      initialStop: placeholderStop,
-      currentStop: placeholderStop,
-      sharesInitial: round2(pos.quantity),
-      sharesRemaining: round2(pos.quantity),
-      riskGbp,
-      positionCostGbp: costGbp,
-      targetResistance: null,
-      plannedRR: null,
-      atrAtEntry: null,
-      partials: [],
-      exitDate: null,
-      exitPrice: null,
-      exitReason: null,
-      realizedPnlGbp: 0,
-      resultR: 0,
-      highestR: 0,
-      rulesFollowed: true,
-      checklistCount: 12,
-      checklistTotal: 12,
-      notes: `Imported from IBKR (${payload?.account.accountId || 'IBKR'}). Update your exact IBKR GTC hard stop in Trade Log if different from the 5% placeholder.`,
-    };
-
-    onImportPosition(imported);
-  };
 
   return (
     <div className="space-y-6">
@@ -181,7 +84,7 @@ export const PortfolioSyncView: React.FC<PortfolioSyncViewProps> = ({
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];
-              if (file) void handleUploadXml(file);
+              if (file) onUploadXml(file);
               e.target.value = '';
             }}
           />
@@ -189,7 +92,7 @@ export const PortfolioSyncView: React.FC<PortfolioSyncViewProps> = ({
           {ibkrReady && (
             <button
               type="button"
-              onClick={() => fetchIbkrSync(true)}
+              onClick={() => onSyncIbkr(true)}
               disabled={loading}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-md bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 disabled:opacity-50 text-white transition-colors whitespace-nowrap"
             >
@@ -257,6 +160,16 @@ export const PortfolioSyncView: React.FC<PortfolioSyncViewProps> = ({
             </button>
           </div>
         </section>
+      )}
+
+      {progressMsg && (
+        <div
+          role="status"
+          className="flex items-center gap-2.5 p-4 rounded-lg border border-teal-200 dark:border-teal-900/70 bg-teal-50/60 dark:bg-teal-950/30 text-xs text-teal-900 dark:text-teal-200"
+        >
+          <RefreshCw className="w-4 h-4 animate-spin shrink-0 text-teal-700 dark:text-teal-400" />
+          <span>{progressMsg}</span>
+        </div>
       )}
 
       {error && (
@@ -336,6 +249,19 @@ export const PortfolioSyncView: React.FC<PortfolioSyncViewProps> = ({
                 </p>
               </div>
             </div>
+
+            {payload.account.netAssetValue === 0 &&
+              payload.positions.length === 0 &&
+              payload.trades.length === 0 && (
+                <div className="p-3.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                  <strong>Heads up:</strong> Your IBKR Flex XML returned £0 across NAV, cash, open positions, and trades. If your account holds cash or stocks, edit your <strong>MeridianDesk</strong> Activity Flex Query in IBKR Client Portal: set <strong>Period</strong> to <strong>Last 30 Calendar Days</strong> (instead of Last Business Day if your account is newly funded), and confirm <strong>Account Information</strong>, <strong>Net Asset Value (NAV) In Base</strong>, <strong>Cash Report</strong>, <strong>Open Positions</strong>, and <strong>Trades</strong> are all checked and saved.
+                  {payload.sectionsFound && payload.sectionsFound.length > 0 && (
+                    <span className="block mt-1 text-[11px] text-amber-800 dark:text-amber-300">
+                      XML elements detected: {payload.sectionsFound.join(', ')}
+                    </span>
+                  )}
+                </div>
+              )}
           </section>
 
           {/* Open Positions */}
@@ -417,7 +343,7 @@ export const PortfolioSyncView: React.FC<PortfolioSyncViewProps> = ({
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => handleImportPosition(pos)}
+                                onClick={() => onImportPosition(pos)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-teal-300 dark:border-teal-800 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 transition-colors"
                               >
                                 <ArrowDownToLine className="w-3 h-3" />

@@ -10,8 +10,9 @@ import {
   UNIVERSE_PRESETS,
 } from './server/screenerEngine.ts';
 import {
-  fetchIbkrFlexStatement,
   parseIbkrFlexXml,
+  pollIbkrFlexStatement,
+  startIbkrFlexRequest,
 } from './server/ibkrFlex.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,6 +23,7 @@ const TICKER_REGEX = /^[A-Z]{1,5}(\.[A-Z])?$/;
 
 // In-memory rate-limit protection cache for IBKR Flex and Alpaca
 const cache = new Map<string, { expiresAt: number; data: unknown }>();
+const pendingIbkrRefs = new Map<string, { statementBase: string; expiresAt: number }>();
 
 function getCached<T>(key: string): T | null {
   const hit = cache.get(key);
@@ -50,8 +52,8 @@ function getIbkrConfig() {
 function getAlpacaConfig() {
   const apiKey = (process.env.ALPACA_API_KEY || '').trim();
   const apiSecret = (process.env.ALPACA_API_SECRET || '').trim();
-  const rawFeed = (process.env.ALPACA_DATA_FEED || 'iex').trim().toLowerCase();
-  const feed: 'iex' | 'sip' = rawFeed === 'sip' ? 'sip' : 'iex';
+  const rawFeed = (process.env.ALPACA_DATA_FEED || 'sip').trim().toLowerCase();
+  const feed: 'iex' | 'sip' = rawFeed === 'iex' ? 'iex' : 'sip';
   return {
     configured: apiKey.length > 0 && apiSecret.length > 0,
     apiKey,
@@ -69,6 +71,9 @@ async function fetchAlpacaDailyBars(
   const startDate = new Date();
   startDate.setDate(startDate.getDate() - 370);
   const startIso = startDate.toISOString().slice(0, 10);
+  // End 16 minutes before now so Alpaca's free Basic plan unlocks full consolidated SIP data
+  // (all US exchanges + true consolidated volume) without hitting the 15-minute live SIP wall.
+  const delayedEndIso = new Date(Date.now() - 16 * 60_000).toISOString();
 
   const grouped: Record<string, DailyBar[]> = {};
   const chunkSize = 35;
@@ -87,6 +92,9 @@ async function fetchAlpacaDailyBars(
         feed,
         limit: '10000',
       });
+      if (feed === 'sip') {
+        params.set('end', delayedEndIso);
+      }
       if (pageToken) params.set('page_token', pageToken);
 
       const url = `https://data.alpaca.markets/v2/stocks/bars?${params.toString()}`;
@@ -154,8 +162,8 @@ async function createServer() {
     });
   });
 
-  // 2. IBKR Read-Only Flex Web Service Portfolio & Trades Sync
-  app.get('/api/ibkr/sync', async (req, res) => {
+  // 2a. IBKR Read-Only Flex Web Service — Step 1 (fast <2s SendRequest)
+  app.get('/api/ibkr/sync/start', async (req, res) => {
     const cfg = getIbkrConfig();
     if (!cfg.configured) {
       res.status(400).json({
@@ -170,18 +178,64 @@ async function createServer() {
     if (!forceRefresh) {
       const cached = getCached<unknown>(cacheKey);
       if (cached) {
-        res.json(cached);
+        res.json({ status: 'ready', payload: cached });
         return;
       }
     }
 
     try {
-      const statement = await fetchIbkrFlexStatement(cfg.flexToken, cfg.queryId);
-      setCached(cacheKey, statement, 60_000);
-      res.json(statement);
+      const started = await startIbkrFlexRequest(cfg.flexToken, cfg.queryId);
+      pendingIbkrRefs.set(started.referenceCode, {
+        statementBase: started.statementBase,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+      res.json({
+        status: 'pending',
+        referenceCode: started.referenceCode,
+      });
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : 'Unable to sync Interactive Brokers Flex statement.';
+        err instanceof Error ? err.message : 'Unable to start Interactive Brokers Flex request.';
+      res.status(502).json({ configured: true, error: message });
+    }
+  });
+
+  // 2b. IBKR Read-Only Flex Web Service — Step 2 (fast <2s GetStatement poll)
+  app.get('/api/ibkr/sync/poll', async (req, res) => {
+    const cfg = getIbkrConfig();
+    if (!cfg.configured) {
+      res.status(400).json({
+        configured: false,
+        error: 'IBKR_FLEX_TOKEN and IBKR_FLEX_QUERY_ID are not configured.',
+      });
+      return;
+    }
+
+    const ref = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+    if (!/^[0-9A-Za-z_-]{4,40}$/.test(ref)) {
+      res.status(400).json({ error: 'Invalid IBKR reference code.' });
+      return;
+    }
+
+    const refRecord = pendingIbkrRefs.get(ref);
+    const statementBase =
+      refRecord && Date.now() <= refRecord.expiresAt
+        ? refRecord.statementBase
+        : 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService/GetStatement';
+
+    try {
+      const result = await pollIbkrFlexStatement(cfg.flexToken, ref, statementBase);
+      if (!result.ready) {
+        res.json({ status: 'pending', message: result.message });
+        return;
+      }
+
+      pendingIbkrRefs.delete(ref);
+      setCached('ibkr:flex:statement', result.payload, 60_000);
+      res.json({ status: 'ready', payload: result.payload });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to retrieve IBKR Flex statement.';
       res.status(502).json({ configured: true, error: message });
     }
   });

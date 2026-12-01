@@ -4,11 +4,14 @@ import {
   AlertTriangle,
   EyeOff,
   FileSpreadsheet,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import {
   AccountSettings,
+  IbkrPosition,
+  IbkrSyncPayload,
   PerformanceMetrics,
   RiskBrakeStatus,
   TradeRecord,
@@ -31,6 +34,13 @@ interface OverviewViewProps {
   onNavigate: (tab: WorkspaceTab) => void;
   onLoadSampleData: () => void;
   hasAnyTrades: boolean;
+  ibkrConfigured: boolean;
+  ibkrPayload: IbkrSyncPayload | null;
+  ibkrLoading: boolean;
+  ibkrError: string | null;
+  onSyncIbkr: () => void;
+  onMatchIbkrNav: (navGbp: number) => void;
+  onImportAllIbkrPositions: (positions: IbkrPosition[]) => void;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
@@ -42,9 +52,33 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onNavigate,
   onLoadSampleData,
   hasAnyTrades,
+  ibkrConfigured,
+  ibkrPayload,
+  ibkrLoading,
+  ibkrError,
+  onSyncIbkr,
+  onMatchIbkrNav,
+  onImportAllIbkrPositions,
 }) => {
   const milestoneReached = metrics.currentEquity >= settings.milestoneTarget;
   const excessToIsa = Math.max(0, metrics.currentEquity - settings.milestoneTarget);
+
+  const openTickerSet = new Set(openTrades.map((t) => t.ticker.toUpperCase()));
+  const unimportedIbkrPositions = (ibkrPayload?.positions || []).filter(
+    (p) => !openTickerSet.has(p.symbol.toUpperCase())
+  );
+  const ibkrHasLiveData = Boolean(
+    ibkrPayload &&
+      (ibkrPayload.account.netAssetValue > 0 ||
+        ibkrPayload.positions.length > 0 ||
+        ibkrPayload.trades.length > 0)
+  );
+  const ibkrReturnedEmpty = Boolean(ibkrPayload && !ibkrHasLiveData);
+  const navDiffersFromOverview = Boolean(
+    ibkrPayload &&
+      ibkrPayload.account.netAssetValue > 0 &&
+      Math.abs(ibkrPayload.account.netAssetValue - metrics.currentEquity) >= 0.5
+  );
 
   return (
     <div className="space-y-8">
@@ -167,6 +201,88 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             />
           </div>
         </div>
+
+        {/* Live IBKR Account Reconciliation Strip */}
+        {ibkrConfigured && (
+          <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">
+            {ibkrHasLiveData && ibkrPayload ? (
+              <>
+                <div className="text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                  <span className="font-sans font-medium text-slate-800 dark:text-slate-200">
+                    IBKR {ibkrPayload.account.accountId}:
+                  </span>{' '}
+                  NAV {formatGbp(ibkrPayload.account.netAssetValue)} · Cash{' '}
+                  {formatGbp(ibkrPayload.account.cashBalance)} · Stocks{' '}
+                  {formatGbp(ibkrPayload.account.stockValue)} · As of{' '}
+                  {ibkrPayload.account.asOfDate}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {navDiffersFromOverview && (
+                    <button
+                      type="button"
+                      onClick={() => onMatchIbkrNav(ibkrPayload.account.netAssetValue)}
+                      className="px-2.5 py-1 text-[11px] font-medium rounded border border-teal-300 dark:border-teal-800 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 transition-colors whitespace-nowrap"
+                    >
+                      Match IBKR NAV ({formatGbp(ibkrPayload.account.netAssetValue)})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onSyncIbkr}
+                    disabled={ibkrLoading}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${ibkrLoading ? 'animate-spin' : ''}`} />
+                    <span>{ibkrLoading ? 'Syncing...' : 'Refresh IBKR'}</span>
+                  </button>
+                </div>
+              </>
+            ) : ibkrReturnedEmpty ? (
+              <>
+                <p className="text-amber-800 dark:text-amber-300">
+                  <strong>IBKR connected, statement empty:</strong> Your Flex Query returned £0 / 0 statements. In IBKR Client Portal, set <strong>Period</strong> to <strong>Last 30 Calendar Days</strong> and enable Account Info, NAV in Base, Cash Report, Open Positions, and Trades.
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('portfolio')}
+                    className="px-2.5 py-1 text-[11px] font-medium rounded border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-colors whitespace-nowrap"
+                  >
+                    Open IBKR Sync
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onSyncIbkr}
+                    disabled={ibkrLoading}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${ibkrLoading ? 'animate-spin' : ''}`} />
+                    <span>{ibkrLoading ? 'Syncing...' : 'Re-sync'}</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="text-slate-500 dark:text-slate-400">
+                  {ibkrLoading
+                    ? 'Syncing live account summary from IBKR Flex...'
+                    : ibkrError
+                    ? `IBKR sync notice: ${ibkrError}`
+                    : 'IBKR Flex connected — awaiting statement.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={onSyncIbkr}
+                  disabled={ibkrLoading}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3 h-3 ${ibkrLoading ? 'animate-spin' : ''}`} />
+                  <span>{ibkrLoading ? 'Syncing...' : 'Sync IBKR'}</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
 
         {/* 4-Column KPI Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 mt-7 pt-6 border-t border-slate-200 dark:border-slate-800">
@@ -331,6 +447,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               Manage in Trade Log
             </button>
           </div>
+
+          {unimportedIbkrPositions.length > 0 && (
+            <div className="mt-3 p-3 rounded-md border border-teal-200 dark:border-teal-900/60 bg-teal-50/60 dark:bg-teal-950/30 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span className="text-teal-900 dark:text-teal-200">
+                <strong>{unimportedIbkrPositions.length} open IBKR position{unimportedIbkrPositions.length > 1 ? 's' : ''}</strong>{' '}
+                ({unimportedIbkrPositions.map((p) => p.symbol).join(', ')}) found in your Flex statement not yet tracked in your Trade Log.
+              </span>
+              <button
+                type="button"
+                onClick={() => onImportAllIbkrPositions(unimportedIbkrPositions)}
+                className="px-3 py-1 text-[11px] font-medium rounded bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white transition-colors whitespace-nowrap"
+              >
+                Import to Overview &amp; Log
+              </button>
+            </div>
+          )}
 
           {openTrades.length === 0 ? (
             <div className="py-10 text-center">

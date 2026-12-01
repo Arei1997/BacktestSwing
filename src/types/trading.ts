@@ -253,6 +253,33 @@ export interface MarketRegimeReport {
   guidance: string;
 }
 
+export interface ChartBarPoint {
+  t: string;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+  ema20: number;
+  sma50: number;
+  sma200: number;
+}
+
+export interface ScreenerRuleCheck {
+  id:
+    | 'trend'
+    | 'liquidity'
+    | 'rs'
+    | 'pullback-zone'
+    | 'light-vol'
+    | 'turn-up-candle'
+    | 'atr-stop'
+    | 'room-2r';
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
 export interface ScreenedCandidate {
   ticker: string;
   sector: string;
@@ -287,6 +314,8 @@ export interface ScreenedCandidate {
   estRewardTo52wR: number;
   score: number;
   reasons: string[];
+  chartBars?: ChartBarPoint[];
+  ruleChecks?: ScreenerRuleCheck[];
 }
 
 export interface ScreenerScanResponse {
@@ -347,6 +376,7 @@ export interface IbkrSyncPayload {
   account: IbkrAccountSummary;
   positions: IbkrPosition[];
   trades: IbkrExecutedTrade[];
+  sectionsFound?: string[];
 }
 
 export interface CalculatorPrefill {

@@ -46,7 +46,17 @@ export interface IbkrSyncPayload {
   account: IbkrAccountSummary;
   positions: IbkrPosition[];
   trades: IbkrExecutedTrade[];
+  sectionsFound?: string[];
 }
+
+export interface IbkrStartResult {
+  referenceCode: string;
+  statementBase: string;
+}
+
+export type IbkrPollResult =
+  | { ready: false; message: string }
+  | { ready: true; payload: IbkrSyncPayload };
 
 const ALLOWED_IBKR_HOSTS = new Set([
   'ndcdyn.interactivebrokers.com',
@@ -73,8 +83,8 @@ function getTagText(xml: string, tag: string): string | null {
  */
 function extractElements(xml: string, tagName: string): Record<string, string>[] {
   const results: Record<string, string>[] = [];
-  const tagRe = new RegExp(`<${tagName}\\s+([^>]*?)\\/?\\s*>`, 'g');
-  const attrRe = /([A-Za-z0-9_:-]+)="([^"]*)"/g;
+  const tagRe = new RegExp(`<${tagName}\\b([^>]*?)\\/?\\s*>`, 'g');
+  const attrRe = /([A-Za-z0-9_:-]+)\s*=\s*(["'])([^"']*)\2/g;
 
   let tagMatch: RegExpExecArray | null;
   while ((tagMatch = tagRe.exec(xml)) !== null) {
@@ -83,7 +93,7 @@ function extractElements(xml: string, tagName: string): Record<string, string>[]
     let attrMatch: RegExpExecArray | null;
     attrRe.lastIndex = 0;
     while ((attrMatch = attrRe.exec(attrBlob)) !== null) {
-      attrs[attrMatch[1]] = decodeXmlEntities(attrMatch[2]);
+      attrs[attrMatch[1]] = decodeXmlEntities(attrMatch[3]);
     }
     results.push(attrs);
   }
@@ -117,38 +127,55 @@ export function parseIbkrFlexXml(
   xml: string,
   source: 'flex-api' | 'uploaded-xml'
 ): IbkrSyncPayload {
+  const flexStatementsList = extractElements(xml, 'FlexStatements');
+  const flexStatements = extractElements(xml, 'FlexStatement');
   const accountInfos = extractElements(xml, 'AccountInformation');
   const equitySummaries = extractElements(xml, 'EquitySummaryByReportDateInBase');
-  const cashReports = extractElements(xml, 'CashReportCurrency');
+  const cashReportCurrencies = extractElements(xml, 'CashReportCurrency');
+  const cashReportNodes = extractElements(xml, 'CashReport');
+  const cashReports = cashReportCurrencies.length > 0 ? cashReportCurrencies : cashReportNodes;
   const openPosEls = extractElements(xml, 'OpenPosition');
   const tradeEls = extractElements(xml, 'Trade');
 
-  const acctInfo = accountInfos[0] || {};
-  const accountId = acctInfo.accountId || openPosEls[0]?.accountId || tradeEls[0]?.accountId || 'IBKR';
-  const baseCurrency = acctInfo.currency || 'GBP';
+  const sectionsFound: string[] = [];
+  if (flexStatementsList[0]?.count === '0' || flexStatements.length === 0) {
+    sectionsFound.push(`FlexStatements(count=${flexStatementsList[0]?.count ?? '0'})`);
+  }
+  if (flexStatements.length > 0) sectionsFound.push('FlexStatement');
+  if (accountInfos.length > 0) sectionsFound.push('AccountInformation');
+  if (equitySummaries.length > 0) sectionsFound.push('Net Asset Value (NAV) In Base');
+  if (cashReports.length > 0) sectionsFound.push('Cash Report');
+  if (openPosEls.length > 0) sectionsFound.push('Open Positions');
+  if (tradeEls.length > 0) sectionsFound.push('Trades');
 
-  // Pick the most recent EquitySummaryByReportDateInBase entry if present
+  const stmtInfo = flexStatements[0] || {};
+  const acctInfo = accountInfos[0] || {};
+  const accountId =
+    acctInfo.accountId ||
+    stmtInfo.accountId ||
+    openPosEls[0]?.accountId ||
+    tradeEls[0]?.accountId ||
+    'IBKR';
+  const baseCurrency = acctInfo.currency || stmtInfo.currency || 'GBP';
+
   const latestEquity =
     equitySummaries.length > 0
-      ? equitySummaries.sort((a, b) => (a.reportDate || '').localeCompare(b.reportDate || ''))[
-          equitySummaries.length - 1
-        ]
+      ? [...equitySummaries].sort((a, b) =>
+          (a.reportDate || '').localeCompare(b.reportDate || '')
+        )[equitySummaries.length - 1]
       : null;
 
-  // Pick BASE_SUMMARY row from CashReportCurrency if present
   const baseCash =
     cashReports.find((r) => r.currency === 'BASE_SUMMARY') ||
     cashReports.find((r) => r.currency === baseCurrency) ||
     cashReports[0] ||
     null;
 
-  // Open positions (skip subtotal/summary rows without a symbol or with levelOfDetail !== 'SUMMARY'/'LOT')
   const seenSymbols = new Map<string, IbkrPosition>();
   for (const el of openPosEls) {
     const symbol = (el.symbol || '').trim().toUpperCase();
     const level = (el.levelOfDetail || 'SUMMARY').toUpperCase();
     if (!symbol) continue;
-    // Prefer SUMMARY rows when both SUMMARY and LOT exist
     if (level === 'LOT' && seenSymbols.has(symbol)) continue;
 
     const quantity = num(el.position ?? el.quantity);
@@ -175,7 +202,6 @@ export function parseIbkrFlexXml(
   }
   const positions = Array.from(seenSymbols.values());
 
-  // Executed trades (prefer EXECUTION or ORDER level, skip SUBTOTAL/TOTAL)
   const trades: IbkrExecutedTrade[] = [];
   for (let i = 0; i < tradeEls.length; i++) {
     const el = tradeEls[i];
@@ -238,6 +264,7 @@ export function parseIbkrFlexXml(
       baseCurrency,
       asOfDate:
         formatIbkrDate(latestEquity?.reportDate) ||
+        formatIbkrDate(stmtInfo.toDate) ||
         positions[0]?.reportDate ||
         new Date().toISOString().slice(0, 10),
       netAssetValue,
@@ -248,11 +275,8 @@ export function parseIbkrFlexXml(
     },
     positions,
     trades: trades.slice(0, 50),
+    sectionsFound,
   };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function fetchIbkrText(url: string): Promise<string> {
@@ -262,7 +286,7 @@ async function fetchIbkrText(url: string): Promise<string> {
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timer = setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(url, {
       method: 'GET',
@@ -281,11 +305,10 @@ async function fetchIbkrText(url: string): Promise<string> {
   }
 }
 
-export async function fetchIbkrFlexStatement(
+export async function startIbkrFlexRequest(
   token: string,
   queryId: string
-): Promise<IbkrSyncPayload> {
-  // Step 1: SendRequest
+): Promise<IbkrStartResult> {
   const sendParams = new URLSearchParams({
     t: token,
     q: queryId,
@@ -299,9 +322,7 @@ export async function fetchIbkrFlexStatement(
     const errCode = getTagText(sendXml, 'ErrorCode') || '';
     const errMsg =
       getTagText(sendXml, 'ErrorMessage') || 'IBKR rejected the Flex SendRequest call.';
-    throw new Error(
-      errCode ? `IBKR Flex error ${errCode}: ${errMsg}` : errMsg
-    );
+    throw new Error(errCode ? `IBKR Flex error ${errCode}: ${errMsg}` : errMsg);
   }
 
   const referenceCode = getTagText(sendXml, 'ReferenceCode');
@@ -309,7 +330,6 @@ export async function fetchIbkrFlexStatement(
     throw new Error('IBKR Flex SendRequest did not return a valid ReferenceCode.');
   }
 
-  // Validate returned retrieval URL strictly against IBKR allowlist
   const returnedUrl = getTagText(sendXml, 'Url') || getTagText(sendXml, 'url');
   let statementBase =
     'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService/GetStatement';
@@ -328,37 +348,39 @@ export async function fetchIbkrFlexStatement(
     }
   }
 
-  // Step 2: Poll GetStatement with polite IBKR-compliant backoff
+  return { referenceCode, statementBase };
+}
+
+export async function pollIbkrFlexStatement(
+  token: string,
+  referenceCode: string,
+  statementBase: string
+): Promise<IbkrPollResult> {
   const getParams = new URLSearchParams({
     t: token,
     q: referenceCode,
     v: '3',
   });
   const statementUrl = `${statementBase}?${getParams.toString()}`;
+  const statementXml = await fetchIbkrText(statementUrl);
 
-  const backoffMs = [2200, 4000, 6000, 8000];
-  let statementXml = '';
-  for (let attempt = 0; attempt < backoffMs.length; attempt++) {
-    await sleep(backoffMs[attempt]);
-    statementXml = await fetchIbkrText(statementUrl);
-
-    if (statementXml.includes('<FlexQueryResponse')) {
-      return parseIbkrFlexXml(statementXml, 'flex-api');
-    }
-
-    const code = getTagText(statementXml, 'ErrorCode');
-    if (code === '1019' || code === '1004' || code === '1018') {
-      // Statement still generating or temporary rate-limit; wait and retry
-      continue;
-    }
-
-    const errMsg =
-      getTagText(statementXml, 'ErrorMessage') ||
-      'IBKR Flex GetStatement returned an unexpected response.';
-    throw new Error(code ? `IBKR Flex error ${code}: ${errMsg}` : errMsg);
+  if (statementXml.includes('<FlexQueryResponse') || statementXml.includes('<FlexStatement')) {
+    return {
+      ready: true,
+      payload: parseIbkrFlexXml(statementXml, 'flex-api'),
+    };
   }
 
-  throw new Error(
-    'IBKR is still generating your Flex statement. Wait 10 seconds and click Refresh.'
-  );
+  const code = getTagText(statementXml, 'ErrorCode');
+  if (code === '1019' || code === '1004' || code === '1018') {
+    return {
+      ready: false,
+      message: 'IBKR is compiling your Flex statement...',
+    };
+  }
+
+  const errMsg =
+    getTagText(statementXml, 'ErrorMessage') ||
+    'IBKR Flex GetStatement returned an unexpected response.';
+  throw new Error(code ? `IBKR Flex error ${code}: ${errMsg}` : errMsg);
 }

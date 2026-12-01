@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Calculator,
@@ -20,6 +20,8 @@ import {
   AccountSettings,
   CalculatorPrefill,
   DailyRoutineState,
+  IbkrPosition,
+  IbkrSyncPayload,
   IntegrationStatus,
   OverrideLogEntry,
   TradeRecord,
@@ -34,6 +36,7 @@ import {
   computePerformanceMetrics,
   computeRiskBrakes,
   formatGbp,
+  round2,
 } from './utils/tradingEngine';
 import { OverviewView } from './components/OverviewView';
 import { ScreenerView } from './components/ScreenerView';
@@ -116,6 +119,21 @@ export default function App() {
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatus | null>(null);
   const [calcPrefill, setCalcPrefill] = useState<CalculatorPrefill | null>(null);
+  const [ibkrPayload, setIbkrPayload] = useState<IbkrSyncPayload | null>(null);
+  const [ibkrLoading, setIbkrLoading] = useState(false);
+  const [ibkrProgressMsg, setIbkrProgressMsg] = useState<string | null>(null);
+  const [ibkrError, setIbkrError] = useState<string | null>(null);
+  const ibkrRunIdRef = useRef(0);
+  const autoAppliedNavRef = useRef(false);
+
+  const parseJsonSafe = async (res: Response): Promise<Record<string, unknown>> => {
+    const raw = await res.text();
+    try {
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      throw new Error(`Server returned HTTP ${res.status} (non-JSON response).`);
+    }
+  };
 
   const fetchIntegrationStatus = async () => {
     try {
@@ -129,9 +147,131 @@ export default function App() {
     }
   };
 
+  const applyIbkrPayload = useCallback(
+    (nextPayload: IbkrSyncPayload) => {
+      setIbkrPayload(nextPayload);
+      if (
+        !autoAppliedNavRef.current &&
+        nextPayload.account.netAssetValue > 0 &&
+        trades.length === 0 &&
+        settings.startingCapital === DEFAULT_SETTINGS.startingCapital
+      ) {
+        autoAppliedNavRef.current = true;
+        setSettings((prev) => ({
+          ...prev,
+          startingCapital: nextPayload.account.netAssetValue,
+        }));
+      }
+    },
+    [trades.length, settings.startingCapital]
+  );
+
+  const runIbkrSync = useCallback(
+    async (forceRefresh = false) => {
+      const runId = ++ibkrRunIdRef.current;
+      setIbkrLoading(true);
+      setIbkrError(null);
+      setIbkrProgressMsg('Requesting Flex statement from IBKR...');
+      try {
+        const startRes = await fetch(`/api/ibkr/sync/start${forceRefresh ? '?refresh=1' : ''}`);
+        const startData = await parseJsonSafe(startRes);
+        if (!startRes.ok) {
+          setIbkrError(String(startData.error || 'Could not start IBKR Flex sync.'));
+          return;
+        }
+
+        if (startData.status === 'ready' && startData.payload) {
+          if (ibkrRunIdRef.current === runId) {
+            applyIbkrPayload(startData.payload as IbkrSyncPayload);
+          }
+          return;
+        }
+
+        const ref = String(startData.referenceCode || '');
+        if (!ref) {
+          setIbkrError('IBKR did not return a Flex reference code.');
+          return;
+        }
+
+        for (let attempt = 1; attempt <= 15; attempt++) {
+          if (ibkrRunIdRef.current !== runId) return;
+          setIbkrProgressMsg(`IBKR is compiling your Flex statement (check ${attempt}/15)...`);
+          await new Promise((r) => setTimeout(r, 3000));
+          if (ibkrRunIdRef.current !== runId) return;
+
+          const pollRes = await fetch(`/api/ibkr/sync/poll?ref=${encodeURIComponent(ref)}`);
+          const pollData = await parseJsonSafe(pollRes);
+          if (!pollRes.ok) {
+            setIbkrError(String(pollData.error || 'Could not retrieve IBKR Flex statement.'));
+            return;
+          }
+          if (pollData.status === 'ready' && pollData.payload) {
+            applyIbkrPayload(pollData.payload as IbkrSyncPayload);
+            return;
+          }
+        }
+
+        setIbkrError(
+          'IBKR is taking longer than expected to compile your statement. Click Sync IBKR to retry.'
+        );
+      } catch (err) {
+        setIbkrError(
+          err instanceof Error
+            ? err.message
+            : 'Network error while contacting the IBKR Flex sync proxy.'
+        );
+      } finally {
+        if (ibkrRunIdRef.current === runId) {
+          setIbkrLoading(false);
+          setIbkrProgressMsg(null);
+        }
+      }
+    },
+    [applyIbkrPayload]
+  );
+
+  const handleUploadIbkrXml = useCallback(
+    async (file: File) => {
+      setIbkrLoading(true);
+      setIbkrError(null);
+      setIbkrProgressMsg('Parsing uploaded Flex XML...');
+      try {
+        const xml = await file.text();
+        const res = await fetch('/api/ibkr/parse-xml', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ xml }),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          setIbkrError(String(data.error || 'Could not parse uploaded IBKR XML file.'));
+        } else {
+          applyIbkrPayload(data as unknown as IbkrSyncPayload);
+          showToast('Loaded IBKR Flex XML statement.');
+        }
+      } catch (err) {
+        setIbkrError(err instanceof Error ? err.message : 'Could not read uploaded XML file.');
+      } finally {
+        setIbkrLoading(false);
+        setIbkrProgressMsg(null);
+      }
+    },
+    [applyIbkrPayload]
+  );
+
   useEffect(() => {
     void fetchIntegrationStatus();
+    return () => {
+      ibkrRunIdRef.current++;
+    };
   }, []);
+
+  useEffect(() => {
+    if (integrationStatus?.ibkr.configured && !ibkrPayload && !ibkrLoading) {
+      void runIbkrSync(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [integrationStatus?.ibkr.configured]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -227,6 +367,79 @@ export default function App() {
   const handleDeleteTrade = (tradeId: string) => {
     setTrades((prev) => prev.filter((t) => t.id !== tradeId));
     showToast('Trade removed from ledger.');
+  };
+
+  const buildTradeFromIbkrPosition = (pos: IbkrPosition): TradeRecord => {
+    const isNasdaq =
+      pos.symbol === 'QQQ' ||
+      pos.symbol === 'QQQM' ||
+      pos.symbol === 'EQQQ' ||
+      pos.symbol === 'CNX1';
+    const fx =
+      pos.currency === 'USD'
+        ? pos.fxRateToBase > 0 && pos.fxRateToBase !== 1
+          ? round2(1 / pos.fxRateToBase)
+          : settings.defaultFxRate
+        : 1;
+
+    const placeholderStop = round2(pos.costBasisPrice * 0.95);
+    const riskGbp = round2(((pos.costBasisPrice - placeholderStop) * pos.quantity) / fx);
+    const costGbp = round2((pos.costBasisPrice * pos.quantity) / fx);
+
+    return {
+      id: `ibkr-${Date.now()}-${pos.symbol}`,
+      ticker: pos.symbol,
+      pot: isNasdaq ? 'nasdaq' : 'swing',
+      sector: isNasdaq ? 'Index ETF (Nasdaq-100)' : 'Technology',
+      currency: pos.currency,
+      fxRate: fx,
+      setupType: isNasdaq ? 'Nasdaq 50-Day Pullback' : 'Pullback to 20 EMA',
+      status: 'open',
+      entryDate: pos.reportDate || new Date().toISOString().slice(0, 10),
+      entryPrice: round2(pos.costBasisPrice),
+      initialStop: placeholderStop,
+      currentStop: placeholderStop,
+      sharesInitial: round2(pos.quantity),
+      sharesRemaining: round2(pos.quantity),
+      riskGbp,
+      positionCostGbp: costGbp,
+      targetResistance: null,
+      plannedRR: null,
+      atrAtEntry: null,
+      partials: [],
+      exitDate: null,
+      exitPrice: null,
+      exitReason: null,
+      realizedPnlGbp: 0,
+      resultR: 0,
+      highestR: 0,
+      rulesFollowed: true,
+      checklistCount: 12,
+      checklistTotal: 12,
+      notes: `Imported from IBKR (${ibkrPayload?.account.accountId || 'IBKR'}). Update your exact IBKR GTC hard stop in Trade Log if different from the 5% placeholder.`,
+    };
+  };
+
+  const handleImportIbkrPosition = (pos: IbkrPosition) => {
+    const existingOpen = new Set(
+      trades.filter((t) => t.status !== 'closed').map((t) => t.ticker.toUpperCase())
+    );
+    if (existingOpen.has(pos.symbol.toUpperCase())) return;
+    const trade = buildTradeFromIbkrPosition(pos);
+    setTrades((prev) => [trade, ...prev]);
+    showToast(`Imported ${trade.ticker} from IBKR into your Trade Log.`);
+  };
+
+  const handleImportAllIbkrPositions = (positions: IbkrPosition[]) => {
+    const existingOpen = new Set(
+      trades.filter((t) => t.status !== 'closed').map((t) => t.ticker.toUpperCase())
+    );
+    const toImport = positions
+      .filter((p) => !existingOpen.has(p.symbol.toUpperCase()))
+      .map(buildTradeFromIbkrPosition);
+    if (toImport.length === 0) return;
+    setTrades((prev) => [...toImport, ...prev]);
+    showToast(`Imported ${toImport.length} open IBKR position${toImport.length > 1 ? 's' : ''} into your Trade Log.`);
   };
 
   const handleLoadSampleData = () => {
@@ -532,12 +745,27 @@ export default function App() {
               onNavigate={navigateTo}
               onLoadSampleData={handleLoadSampleData}
               hasAnyTrades={trades.length > 0}
+              ibkrConfigured={integrationStatus?.ibkr.configured ?? false}
+              ibkrPayload={ibkrPayload}
+              ibkrLoading={ibkrLoading}
+              ibkrError={ibkrError}
+              onSyncIbkr={() => void runIbkrSync(true)}
+              onMatchIbkrNav={(navGbp) => {
+                setSettings((prev) => ({
+                  ...prev,
+                  startingCapital: navGbp,
+                }));
+                showToast(`Synced Overview baseline to live IBKR NAV (${formatGbp(navGbp)}).`);
+              }}
+              onImportAllIbkrPositions={handleImportAllIbkrPositions}
             />
           )}
 
           {activeTab === 'screener' && (
             <ScreenerView
               integrationStatus={integrationStatus}
+              brakes={brakes}
+              openTrades={openTrades}
               onRefreshStatus={() => {
                 void fetchIntegrationStatus();
                 showToast('Checked environment secret status.');
@@ -576,17 +804,19 @@ export default function App() {
           {activeTab === 'portfolio' && (
             <PortfolioSyncView
               integrationStatus={integrationStatus}
-              settings={settings}
               existingTrades={trades}
               quietMode={quietMode}
+              payload={ibkrPayload}
+              loading={ibkrLoading}
+              progressMsg={ibkrProgressMsg}
+              error={ibkrError}
+              onSyncIbkr={(forceRefresh) => void runIbkrSync(forceRefresh)}
+              onUploadXml={handleUploadIbkrXml}
               onRefreshStatus={() => {
                 void fetchIntegrationStatus();
                 showToast('Checked IBKR Flex secret status.');
               }}
-              onImportPosition={(trade) => {
-                setTrades((prev) => [trade, ...prev]);
-                showToast(`Imported ${trade.ticker} from IBKR into your Trade Log.`);
-              }}
+              onImportPosition={handleImportIbkrPosition}
               onSyncLiveBalance={(totalValueGbp) => {
                 setSettings((prev) => ({
                   ...prev,

@@ -23,6 +23,33 @@ export interface MarketRegimeReport {
   guidance: string;
 }
 
+export interface ChartBarPoint {
+  t: string;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+  ema20: number;
+  sma50: number;
+  sma200: number;
+}
+
+export interface ScreenerRuleCheck {
+  id:
+    | 'trend'
+    | 'liquidity'
+    | 'rs'
+    | 'pullback-zone'
+    | 'light-vol'
+    | 'turn-up-candle'
+    | 'atr-stop'
+    | 'room-2r';
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
 export interface ScreenedCandidate {
   ticker: string;
   sector: string;
@@ -64,6 +91,8 @@ export interface ScreenedCandidate {
   estRewardTo52wR: number;
   score: number;
   reasons: string[];
+  chartBars: ChartBarPoint[];
+  ruleChecks: ScreenerRuleCheck[];
 }
 
 export const UNIVERSE_PRESETS: Record<
@@ -179,6 +208,21 @@ function sma(values: number[], period: number): number | null {
     sum += values[i];
   }
   return sum / period;
+}
+
+function smaSeries(values: number[], period: number): number[] {
+  const out: number[] = [];
+  let running = 0;
+  for (let i = 0; i < values.length; i++) {
+    running += values[i];
+    if (i >= period) {
+      running -= values[i - period];
+      out.push(running / period);
+    } else {
+      out.push(running / (i + 1));
+    }
+  }
+  return out;
 }
 
 function emaSeries(values: number[], period: number): number[] {
@@ -470,6 +514,86 @@ export function evaluateTickerSetup(
 
   const changePercent = prev.c > 0 ? ((last.c - prev.c) / prev.c) * 100 : 0;
 
+  const sma50Arr = smaSeries(closes, 50);
+  const sma200Arr = smaSeries(closes, 200);
+  const sliceStart = Math.max(0, bars.length - 90);
+  const chartBars: ChartBarPoint[] = [];
+  for (let i = sliceStart; i < bars.length; i++) {
+    const b = bars[i];
+    chartBars.push({
+      t: b.t.slice(0, 10),
+      o: round2(b.o),
+      h: round2(b.h),
+      l: round2(b.l),
+      c: round2(b.c),
+      v: Math.round(b.v),
+      ema20: round2(ema20Arr[i]),
+      sma50: round2(sma50Arr[i]),
+      sma200: round2(sma200Arr[i]),
+    });
+  }
+
+  const ruleChecks: ScreenerRuleCheck[] = [
+    {
+      id: 'trend',
+      label: 'Uptrend Stack (Price > 50 SMA > 200 SMA)',
+      passed: isNasdaqEtf ? last.c > sma200 : passesTrendFilter,
+      detail: `Close $${round2(last.c)} · 50d $${round2(sma50)} · 200d $${round2(sma200)}`,
+    },
+    {
+      id: 'liquidity',
+      label: 'Price ≥ $10 & Liquidity (≥ 1M sh or $20M/d)',
+      passed: passesLiquidityFilter,
+      detail: `${(avgVolume20 / 1_000_000).toFixed(2)}M sh/d · $${round2(dollarVolume20M)}M/d`,
+    },
+    {
+      id: 'rs',
+      label: '6-Month Strength vs SPY & Near 52w High',
+      passed: isNasdaqEtf ? distFrom52wHighPct <= 25 : passesRsFilter,
+      detail: `${rs6mVsSpy >= 0 ? '+' : ''}${round2(rs6mVsSpy)}% vs SPY · ${round2(distFrom52wHighPct)}% off 52w high`,
+    },
+    {
+      id: 'pullback-zone',
+      label: 'Pullback / Base at Key Support',
+      passed: setupMatch !== null,
+      detail: setupMatch
+        ? `${setupMatch} (${pullbackDays}d off high)`
+        : `No active pullback/retest at 20 EMA ($${round2(ema20)}) or 50 SMA ($${round2(sma50)})`,
+    },
+    {
+      id: 'light-vol',
+      label: 'Pullback Volume Contracting',
+      passed: volumeContracting,
+      detail: volumeContracting
+        ? 'Recent pullback volume below 20-day average'
+        : 'Pullback volume is still at or above 20-day average',
+    },
+    {
+      id: 'turn-up-candle',
+      label: 'Turn-Up Confirmation Candle',
+      passed: candleSignal !== 'Watching Pullback',
+      detail:
+        candleSignal !== 'Watching Pullback'
+          ? `${candleSignal} close — ready for Buy-Stop above $${suggestedEntry.toFixed(2)}`
+          : 'No turn-up candle yet — monitor daily close',
+    },
+    {
+      id: 'atr-stop',
+      label: 'Stop Width ≤ 3.0 ATR',
+      passed: stopAtrMultiple <= 3.0,
+      detail: `${stopAtrMultiple.toFixed(2)} ATR ($${suggestedEntry.toFixed(2)} → $${suggestedStop.toFixed(2)})`,
+    },
+    {
+      id: 'room-2r',
+      label: '≥ 2.0R Room to 52-Week High',
+      passed: estRewardTo52wR >= 2.0,
+      detail:
+        high52w > suggestedEntry
+          ? `${estRewardTo52wR.toFixed(1)}R to 52w high ($${round2(high52w)})`
+          : 'Trading near 52w high (blue-sky clearance — check left chart)',
+    },
+  ];
+
   return {
     ticker,
     sector,
@@ -498,5 +622,7 @@ export function evaluateTickerSetup(
     estRewardTo52wR,
     score,
     reasons,
+    chartBars,
+    ruleChecks,
   };
 }
